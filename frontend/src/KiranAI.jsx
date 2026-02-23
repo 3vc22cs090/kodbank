@@ -13,6 +13,22 @@ const KiranAI = () => {
     const [showSettings, setShowSettings] = useState(false);
     const navigate = useNavigate();
 
+    // Function to format URL to direct HF Space endpoint
+    const formatAiUrl = (url) => {
+        if (!url) return '';
+        let formatted = url.trim();
+        // If it's a UI URL, convert it: https://huggingface.co/spaces/user/space -> https://user-space.hf.space
+        if (formatted.includes('huggingface.co/spaces/')) {
+            const parts = formatted.split('huggingface.co/spaces/')[1].split('/');
+            if (parts.length >= 2) {
+                const user = parts[0];
+                const space = parts[1].replace(/_/g, '-'); // HF subdomains use dashes
+                return `https://${user.toLowerCase()}-${space.toLowerCase()}.hf.space`;
+            }
+        }
+        return formatted;
+    };
+
     const handleSend = async (e) => {
         e.preventDefault();
         if (!input.trim() || isLoading) return;
@@ -32,7 +48,7 @@ const KiranAI = () => {
                     'Content-Type': 'application/json',
                 },
                 body: JSON.stringify({
-                    targetUrl: aiUrl,
+                    targetUrl: formatAiUrl(aiUrl),
                     data: {
                         data: [userContent]
                     }
