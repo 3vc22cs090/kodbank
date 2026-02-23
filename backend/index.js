@@ -1,0 +1,244 @@
+const express = require('express');
+const path = require('path');
+const jwt = require('jsonwebtoken');
+const cookieParser = require('cookie-parser');
+const cors = require('cors');
+const bcrypt = require('bcryptjs');
+const axios = require('axios');
+const { setupDb } = require('./db');
+
+const app = express();
+const PORT = process.env.PORT || 5000;
+const JWT_SECRET = 'kodbank_secret_key_123';
+const HF_TOKEN = process.env.HF_TOKEN;
+
+app.use(express.json());
+app.use(cookieParser());
+app.use(cors({
+    origin: '*', // More permissive for deployment
+    credentials: true
+}));
+
+let db;
+
+// Initialize Database
+setupDb().then(database => {
+    db = database;
+    console.log('Database connected and initialized.');
+});
+
+// Middleware to verify JWT
+const verifyToken = async (req, res, next) => {
+    const token = req.cookies.token;
+
+    if (!token) {
+        return res.status(401).json({ message: 'No token provided' });
+    }
+
+    try {
+        const decoded = jwt.verify(token, JWT_SECRET);
+
+        // Verify against JWT database as requested
+        const dbToken = await db.get(
+            'SELECT * FROM jwt_tokens WHERE token_value = ? AND customer_id = ? AND expiry > ?',
+            [token, decoded.customer_id, new Date().toISOString()]
+        );
+
+        if (!dbToken) {
+            return res.status(401).json({ message: 'Invalid or expired token in database' });
+        }
+
+        req.userId = decoded.customer_id;
+        next();
+    } catch (err) {
+        return res.status(401).json({ message: 'Unauthorized' });
+    }
+};
+
+// Login Route
+app.post('/api/login', async (req, res) => {
+    const { customer_id, password } = req.body;
+
+    try {
+        const user = await db.get('SELECT * FROM users WHERE customer_id = ?', customer_id);
+
+        if (!user || !(await bcrypt.compare(password, user.customer_password))) {
+            return res.status(401).json({ message: 'Invalid credentials' });
+        }
+
+        const token = jwt.sign({ customer_id: user.customer_id }, JWT_SECRET, { expiresIn: '1h' });
+        const expiry = new Date(Date.now() + 3600000).toISOString();
+
+        // Store token in JWT database
+        await db.run(
+            'INSERT INTO jwt_tokens (token_value, customer_id, expiry) VALUES (?, ?, ?)',
+            [token, user.customer_id, expiry]
+        );
+
+        res.cookie('token', token, {
+            httpOnly: true,
+            secure: false, // Set to true in production
+            sameSite: 'lax',
+            maxAge: 3600000
+        });
+
+        res.json({ message: 'Login successful', user: { name: user.customer_name, id: user.customer_id } });
+    } catch (err) {
+        console.error(err);
+        res.status(500).json({ message: 'Server error' });
+    }
+});
+
+// Secure Balance & History Route
+app.post('/api/secure-balance', verifyToken, async (req, res) => {
+    const { password } = req.body;
+
+    try {
+        const user = await db.get('SELECT * FROM users WHERE customer_id = ?', req.userId);
+
+        if (!(await bcrypt.compare(password, user.customer_password))) {
+            return res.status(401).json({ message: 'Invalid password' });
+        }
+
+        const history = await db.all(
+            'SELECT * FROM transactions WHERE sender_id = ? OR recipient_id = ? ORDER BY timestamp DESC',
+            [req.userId, req.userId]
+        );
+
+        res.json({
+            balance: user.balance,
+            customer_name: user.customer_name,
+            customer_id: user.customer_id,
+            history
+        });
+    } catch (err) {
+        console.error(err);
+        res.status(500).json({ message: 'Server error' });
+    }
+});
+
+// Transfer Money Route
+app.post('/api/transfer', verifyToken, async (req, res) => {
+    const { recipient_id, amount } = req.body;
+    const sender_id = req.userId;
+    const transferAmount = parseFloat(amount);
+
+    if (isNaN(transferAmount) || transferAmount <= 0) {
+        return res.status(400).json({ message: 'Invalid amount' });
+    }
+
+    try {
+        const sender = await db.get('SELECT customer_name, balance FROM users WHERE customer_id = ?', sender_id);
+        const recipient = await db.get('SELECT customer_name, customer_id FROM users WHERE customer_id = ?', recipient_id);
+
+        if (!recipient) {
+            return res.status(404).json({ message: 'Recipient not found' });
+        }
+
+        console.log(`Transfer attempt: From ${sender_id} (${sender.balance}) to ${recipient_id} | Amount: ${transferAmount}`);
+
+        if (sender.balance < transferAmount) {
+            return res.status(400).json({
+                message: `Insufficient balance. Your current balance is $${sender.balance.toFixed(2)}.`
+            });
+        }
+
+        // Transactional update
+        await db.run('BEGIN TRANSACTION');
+        await db.run('UPDATE users SET balance = balance - ? WHERE customer_id = ?', [transferAmount, sender_id]);
+        await db.run('UPDATE users SET balance = balance + ? WHERE customer_id = ?', [transferAmount, recipient_id]);
+
+        // Log transaction
+        await db.run(
+            'INSERT INTO transactions (sender_id, sender_name, recipient_id, recipient_name, amount, timestamp) VALUES (?, ?, ?, ?, ?, ?)',
+            [sender_id, sender.customer_name, recipient_id, recipient.customer_name, transferAmount, new Date().toISOString()]
+        );
+
+        await db.run('COMMIT');
+        console.log('Transfer finalized successfully.');
+
+        res.json({ message: 'Transfer successful' });
+    } catch (err) {
+        if (db) await db.run('ROLLBACK');
+        console.error('Transfer Error:', err);
+        res.status(500).json({ message: 'Transaction failed' });
+    }
+});
+
+// Register Route
+app.post('/api/register', async (req, res) => {
+    const { customer_id, customer_name, email_id, password } = req.body;
+
+    try {
+        const existingUser = await db.get('SELECT * FROM users WHERE customer_id = ? OR email_id = ?', [customer_id, email_id]);
+        if (existingUser) {
+            return res.status(400).json({ message: 'Customer ID or Email already exists' });
+        }
+
+        const hashedPassword = await bcrypt.hash(password, 10);
+        await db.run(
+            'INSERT INTO users (customer_id, customer_name, customer_password, balance, email_id) VALUES (?, ?, ?, ?, ?)',
+            [customer_id, customer_name, hashedPassword, 1000.0, email_id]
+        );
+
+        res.json({ message: 'Registration successful. You can now login.' });
+    } catch (err) {
+        console.error(err);
+        res.status(500).json({ message: 'Server error during registration' });
+    }
+});
+
+// Logout Route
+// AI Proxy Route to bypass CORS with fallback support
+app.post('/api/ai-proxy', async (req, res) => {
+    const { targetUrl, data } = req.body;
+
+    if (!targetUrl) {
+        return res.status(400).json({ message: 'Target URL is required' });
+    }
+
+    // Try primary and secondary endpoints
+    const endpoints = [`${targetUrl}/api/predict`, `${targetUrl}/predict`];
+    let lastError = null;
+
+    for (const endpoint of endpoints) {
+        try {
+            console.log(`Proxying request to AI Server: ${endpoint}`);
+            const response = await axios.post(endpoint, data, {
+                headers: {
+                    'Content-Type': 'application/json',
+                    'Authorization': `Bearer ${HF_TOKEN}`
+                },
+                timeout: 10000
+            });
+            console.log(`Success from ${endpoint}`);
+            return res.json(response.data);
+        } catch (err) {
+            console.warn(`Failed to connect to ${endpoint}: ${err.message}`);
+            lastError = err;
+        }
+    }
+
+    // Mock Fallback if real server is down
+    console.log('AI Server unreachable. Providing mock response for resilience.');
+    res.json({
+        data: ["I'm currently in high-load/maintenance mode, but I can still help with Kodbank basics! What can I do for you today?"],
+        is_mock: true
+    });
+});
+
+app.post('/api/logout', (req, res) => {
+    res.clearCookie('token');
+    res.json({ message: 'Logged out successfully' });
+});
+
+// Serve Static Assets from Frontend
+app.use(express.static(path.join(__dirname, '../frontend/dist')));
+
+app.get('*', (req, res) => {
+    res.sendFile(path.join(__dirname, '../frontend/dist', 'index.html'));
+});
+
+app.listen(PORT, () => {
+    console.log(`Server running on http://localhost:${PORT}`);
+});
