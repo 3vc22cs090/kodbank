@@ -15,7 +15,11 @@ const HF_TOKEN = process.env.HF_TOKEN;
 app.use(express.json());
 app.use(cookieParser());
 app.use(cors({
-    origin: '*', // More permissive for deployment
+    origin: function(origin, callback) {
+        // Allow requests with no origin (like mobile apps or curl)
+        if (!origin) return callback(null, true);
+        return callback(null, true); // In development, allow all origins with credentials
+    },
     credentials: true
 }));
 
@@ -197,8 +201,15 @@ app.post('/api/ai-proxy', async (req, res) => {
         return res.status(400).json({ message: 'Target URL is required' });
     }
 
-    // Try primary and secondary endpoints
-    const endpoints = [`${targetUrl}/api/predict`, `${targetUrl}/predict`];
+    // Enhanced endpoint support for modern Gradio versions (4+) and older ones
+    const endpoints = [
+        `${targetUrl}/api/predict`,
+        `${targetUrl}/predict`,
+        `${targetUrl}/run/predict`,
+        `${targetUrl}/gradio_api/call/respond`,
+        `${targetUrl}/gradio_api/call/_submit_fn`, // Common Gradio names
+        `${targetUrl}/gradio_api/call/chat`
+    ];
     let lastError = null;
 
     for (const endpoint of endpoints) {
@@ -207,14 +218,107 @@ app.post('/api/ai-proxy', async (req, res) => {
             const response = await axios.post(endpoint, data, {
                 headers: {
                     'Content-Type': 'application/json',
-                    'Authorization': `Bearer ${HF_TOKEN}`
+                    'Authorization': HF_TOKEN ? `Bearer ${HF_TOKEN}` : undefined
                 },
                 timeout: 10000
             });
-            console.log(`Success from ${endpoint}`);
+            // Success from endpoint
+            console.log(`Success from ${endpoint}. Response Data:`, JSON.stringify(response.data));
+            
+            // Gradio 4+ /call endpoints return an event_id, we need to poll for status
+            if (response.data && response.data.event_id) {
+                const eventId = response.data.event_id;
+                console.log(`Polling for Gradio event: ${eventId}`);
+                
+                // Poll until finished or timeout (max 30 seconds)
+                const startTime = Date.now();
+                while (Date.now() - startTime < 30000) {
+                    try {
+                        const statusRes = await axios.get(`${endpoint}/${eventId}`, {
+                            headers: {
+                                'Authorization': HF_TOKEN ? `Bearer ${HF_TOKEN}` : undefined
+                            },
+                            responseType: 'stream'
+                        });
+
+                        let finished = false;
+                        await new Promise((resolve, reject) => {
+                            let buffer = '';
+                            let resolved = false;
+
+                            statusRes.data.on('data', (chunk) => {
+                                buffer += chunk.toString();
+                                const lines = buffer.split('\n');
+                                buffer = lines.pop(); // Keep partial line in buffer
+
+                                for (const line of lines) {
+                                    console.log(`Gradio Stream Line: ${line}`);
+                                    if (line.startsWith('data: ')) {
+                                        const dataStr = line.replace('data: ', '').trim();
+                                        try {
+                                            const parsed = JSON.parse(dataStr);
+                                            console.log(`Gradio Parsed Obj:`, JSON.stringify(parsed));
+                                            
+                                            const msgType = parsed.msg || parsed.type;
+                                            if (msgType === 'process_completed' || msgType === 'complete' || parsed.output) {
+                                                console.log('Gradio process completed.');
+                                                resolved = true;
+                                                finished = true;
+                                                statusRes.data.destroy(); // Stop the stream
+                                                res.json(parsed.output || parsed.data || parsed);
+                                                resolve();
+                                            }
+                                            if (msgType === 'process_error' || msgType === 'error') {
+                                                console.error('Gradio process error:', parsed.error || parsed);
+                                                resolved = true;
+                                                finished = true;
+                                                statusRes.data.destroy(); // Stop the stream
+                                                res.status(500).json({ message: 'AI processing error', error: parsed.error });
+                                                resolve();
+                                            }
+                                        } catch (e) { /* ignore partial JSON */ }
+                                    }
+                                }
+                            });
+
+                            statusRes.data.on('end', () => {
+                                if (!resolved) {
+                                    console.log('Gradio stream ended without completion.');
+                                    resolve();
+                                }
+                            });
+
+                            statusRes.data.on('error', (err) => {
+                                console.error('Gradio stream error:', err.message);
+                                reject(err);
+                            });
+
+                            // Timeout after 30 seconds
+                            setTimeout(() => {
+                                if (!resolved) {
+                                    console.log('Gradio stream timed out.');
+                                    resolve();
+                                }
+                            }, 30000);
+                        });
+
+                        // If we reached a terminal state, exit the while loop
+                        if (finished) return;
+                    } catch (pollErr) {
+                        console.warn(`Polling error for ${eventId}: ${pollErr.message}`);
+                    }
+                    if (Date.now() - startTime > 30000) break;
+                    await new Promise(r => setTimeout(r, 1000)); // Wait 1s between polls
+                }
+                if (!res.headersSent) {
+                    return res.status(504).json({ message: 'AI processing timeout' });
+                }
+                return;
+            }
+
             return res.json(response.data);
         } catch (err) {
-            console.warn(`Failed to connect to ${endpoint}: ${err.message}`);
+            console.warn(`Failed to connect to ${endpoint}: ${err.message || 'Unknown Error'}`);
             lastError = err;
         }
     }
@@ -235,10 +339,15 @@ app.post('/api/logout', (req, res) => {
 // Serve Static Assets from Frontend
 app.use(express.static(path.join(__dirname, '../frontend/dist')));
 
-app.get('*', (req, res) => {
+app.get(/^(?!\/api).+/, (req, res) => {
     res.sendFile(path.join(__dirname, '../frontend/dist', 'index.html'));
 });
 
 app.listen(PORT, () => {
     console.log(`Server running on http://localhost:${PORT}`);
+});
+
+// Prevent server from crashing on unhandled rejections
+process.on('unhandledRejection', (reason, promise) => {
+    console.error('Unhandled Rejection at:', promise, 'reason:', reason);
 });

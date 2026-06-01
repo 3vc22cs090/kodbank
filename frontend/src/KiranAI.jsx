@@ -9,7 +9,7 @@ const KiranAI = () => {
     ]);
     const [isSidebarOpen, setIsSidebarOpen] = useState(true);
     const [isLoading, setIsLoading] = useState(false);
-    const [aiUrl, setAiUrl] = useState('https://3vc22cs090-kodbank-ai.hf.space');
+    const [aiUrl, setAiUrl] = useState('https://huggingface.co/spaces/Kiran143/kiran_ppai');
     const [showSettings, setShowSettings] = useState(false);
     const navigate = useNavigate();
 
@@ -50,7 +50,7 @@ const KiranAI = () => {
                 body: JSON.stringify({
                     targetUrl: formatAiUrl(aiUrl),
                     data: {
-                        data: [userContent]
+                        data: [userContent, null, "You are a friendly Chatbot.", 512, 0.7, 0.95]
                     }
                 })
             });
